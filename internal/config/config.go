@@ -229,6 +229,9 @@ type Settings struct {
 	CooldownFailures int `yaml:"cooldown_failures"`
 	// Cooldown is how long such a target stays last.
 	Cooldown time.Duration `yaml:"cooldown"`
+	// ShutdownDelay is how long /readyz answers 503 after a stop signal, with calls still
+	// served, before the listener closes, so a load balancer stops sending new calls first.
+	ShutdownDelay time.Duration `yaml:"shutdown_delay"`
 	// ShutdownTimeout is how long open calls get to finish after a stop signal.
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
 }
@@ -416,6 +419,9 @@ func (c *Bootstrap) validate() error {
 	}
 	if c.Settings.RequestTimeout < 0 {
 		return fmt.Errorf("config: settings.request_timeout %s must be positive", c.Settings.RequestTimeout)
+	}
+	if c.Settings.ShutdownDelay < 0 {
+		return fmt.Errorf("config: settings.shutdown_delay %s must be positive", c.Settings.ShutdownDelay)
 	}
 	if c.Settings.ShutdownTimeout < 0 {
 		return fmt.Errorf("config: settings.shutdown_timeout %s must be positive", c.Settings.ShutdownTimeout)
