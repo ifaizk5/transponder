@@ -12,8 +12,9 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 - `GET /admin/v1/status` has an `oidc` object while OIDC is on: the issuer, the number of signing keys this replica holds, when they were last fetched, and the error and time of the latest fetch when it failed. A failed key refresh with keys still cached shows here, so stale keys are visible without reading the log. The object is this replica's view and is left out when OIDC is off (#186).
 - `GET /admin/v1/audit` takes `action`, one of `create`, `update`, `delete` or `rotate`, so `?action=delete` lists only the deletes. Any other value is 400 `invalid` on `action`.
 - Together AI provider (`type: together`) defaulting to `https://api.together.xyz/v1` and sending `api_key` as a bearer token. A `base_url` still overrides that default. No prices are included, so calls are logged as unpriced.
+- Moonshot AI (Kimi) provider (`type: moonshot`) defaulting to `https://api.moonshot.ai/v1` and sending `api_key` as a bearer token. A `base_url` still overrides that default. The China host is `https://api.moonshot.cn/v1`. No prices are included, so calls are logged as unpriced.
 - `settings.shutdown_timeout` (environment `TRANSPONDER_SETTINGS__SHUTDOWN_TIMEOUT`, default `10s`) sets how long open calls get to finish after a stop signal. A stream that runs longer than the default is cut on every rolling deploy, so raise it to the longest call you want to finish, for example `5m`, and match the pod's termination grace period (#177).
-
+>
 ### Changed
 
 - A config with two budgets for one subject and period, or two profile bindings for one subject, no longer loads, and an admin API write that would make one is refused. The limiter applied both budgets or took the first binding, so the second line did nothing and `--config-test` said `config ok`. The error names both entries, and a binding from `profiles_file` counts too (#171).
