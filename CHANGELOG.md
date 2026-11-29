@@ -6,10 +6,10 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ### Added
 
+- `GET /admin/v1/status` has an `oidc` object while OIDC is on: the issuer, the number of signing keys this replica holds, when they were last fetched, and the error and time of the latest fetch when it failed. A failed key refresh with keys still cached shows here, so stale keys are visible without reading the log. The object is this replica's view and is left out when OIDC is off (#186).
+- `log_requests: true` (`TRANSPONDER_LOG_REQUESTS`) logs one info line, `call`, per call with its request id, endpoint, route, provider, model, status, duration, tokens, cost, user and key name, so a failed call can be found by request id in a log store. It never holds the prompt, the answer or a provider error. Off by default (#179).
 - `GET /admin/v1/audit` takes `action`, one of `create`, `update`, `delete` or `rotate`, so `?action=delete` lists only the deletes. Any other value is 400 `invalid` on `action`.
 - Together AI provider (`type: together`) defaulting to `https://api.together.xyz/v1` and sending `api_key` as a bearer token. A `base_url` still overrides that default. No prices are included, so calls are logged as unpriced.
->- `log_requests: true` (`TRANSPONDER_LOG_REQUESTS`) logs one info line, `call`, per call with its request id, endpoint, route, provider, model, status, duration, tokens, cost, user and key name, so a failed call can be found by request id in a log store. It never holds the prompt, the answer or a provider error. Off by default (#179).
->
 ### Fixed
 
 - An embeddings request whose `input` is a list of token ids, or a list of such lists, counts as one token per id when the provider sends no usage. It used to be estimated as zero tokens, so the call cost nothing.
