@@ -10,6 +10,11 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 - `log_requests: true` (`TRANSPONDER_LOG_REQUESTS`) logs one info line, `call`, per call with its request id, endpoint, route, provider, model, status, duration, tokens, cost, user and key name, so a failed call can be found by request id in a log store. It never holds the prompt, the answer or a provider error. Off by default (#179).
 - `GET /admin/v1/audit` takes `action`, one of `create`, `update`, `delete` or `rotate`, so `?action=delete` lists only the deletes. Any other value is 400 `invalid` on `action`.
 - Together AI provider (`type: together`) defaulting to `https://api.together.xyz/v1` and sending `api_key` as a bearer token. A `base_url` still overrides that default. No prices are included, so calls are logged as unpriced.
+
+### Changed
+
+- A config with two budgets for one subject and period, or two profile bindings for one subject, no longer loads, and an admin API write that would make one is refused. The limiter applied both budgets or took the first binding, so the second line did nothing and `--config-test` said `config ok`. The error names both entries, and a binding from `profiles_file` counts too (#171).
+
 ### Fixed
 
 - An embeddings request whose `input` is a list of token ids, or a list of such lists, counts as one token per id when the provider sends no usage. It used to be estimated as zero tokens, so the call cost nothing.
