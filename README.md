@@ -105,6 +105,26 @@ docker run -d --name transponder -p 8080:8080 -v transponder:/data ghcr.io/raven
 docker logs transponder
 ```
 
+Where logs are shipped to a log store, keep the admin secret out of them: set `bootstrap_admin_key: false` (`TRANSPONDER_BOOTSTRAP_ADMIN_KEY=false`) and make the key from a script or a Helm hook instead. `transponder keys create` opens the configured store, SQLite or Postgres, makes the key with a `cli` record in the audit log, and prints only the secret to stdout. With SQLite it refuses a database file that does not exist yet, so a wrong path cannot put the key in a new, empty database: run it after the gateway's first start, against the same volume:
+
+```shell
+docker run --rm -v transponder:/data ghcr.io/raven-clown/transponder:latest keys create --name admin --role admin
+```
+
+The secret is on that command's stdout, and a Helm hook or CI job's stdout is collected like any other log. Put it straight into a secret instead of letting it print, with the same `--config` and environment the gateway uses. In bash:
+
+```shell
+set -euo pipefail
+umask 077
+key_file=$(mktemp)
+trap 'rm -f "$key_file"' EXIT
+transponder keys create --config /etc/transponder/transponder.yaml --name admin --role admin | tr -d '\n' > "$key_file"
+test -s "$key_file"
+kubectl create secret generic transponder-admin --from-file=key="$key_file"
+```
+
+The key goes through a file only the job can read, so it is never on a command line, where `set -x` would echo it into the job log and the process list would show it. `pipefail` and `test -s` stop the script before `kubectl` when the key could not be made, so no empty secret is left behind, and `tr` drops the line break the command ends its output with, so a pod that reads the secret as an environment variable gets the key alone.
+
 Image tags follow the releases: `v0.3.0` for one release, `v0.3` for the newest patch of a minor line, and `latest`. To use a config file, mount it and pass `--config`:
 
 ```shell
