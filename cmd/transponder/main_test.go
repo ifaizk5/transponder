@@ -17,6 +17,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1092,23 +1093,30 @@ func timeoutConfig(t *testing.T, upURL string) *config.Bootstrap {
 	}
 }
 
-func postChat(t *testing.T, addr, key, body string) (int, []byte) {
-	t.Helper()
+// tryPostChat is postChat for a goroutine other than the test's, where t.Fatal must not be
+// called: it returns the error instead.
+func tryPostChat(addr, key, body string) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://"+addr+"/v1/chat/completions", strings.NewReader(body))
 	if err != nil {
-		t.Fatal(err)
+		return 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatal(err)
+		return 0, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	b, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, b, err
+}
+
+func postChat(t *testing.T, addr, key, body string) (int, []byte) {
+	t.Helper()
+	status, b, err := tryPostChat(addr, key, body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return resp.StatusCode, b
+	return status, b
 }
 
 func TestAttemptTimeout(t *testing.T) {
@@ -1284,16 +1292,26 @@ func TestServeTwoReplicasShareABudget(t *testing.T) {
 	var mu sync.Mutex
 	statuses := map[int]int{}
 	var wg sync.WaitGroup
+	// t.Fatal belongs to the test's own goroutine, so the calls send their errors back.
+	errs := make(chan error, 40)
 	for i := range 40 {
 		addr := []net.Listener{first, second}[i%2].Addr().String()
 		wg.Go(func() {
-			status, _ := postChat(t, addr, key, `{"model":"gpt-5","max_tokens":500,"messages":[{"role":"user","content":"ping"}]}`)
+			status, _, err := tryPostChat(addr, key, `{"model":"gpt-5","max_tokens":500,"messages":[{"role":"user","content":"ping"}]}`)
+			if err != nil {
+				errs <- err
+				return
+			}
 			mu.Lock()
 			statuses[status]++
 			mu.Unlock()
 		})
 	}
 	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
 	if statuses[http.StatusOK] == 0 || statuses[http.StatusPaymentRequired] == 0 || statuses[http.StatusOK]+statuses[http.StatusPaymentRequired] != 40 {
 		t.Fatalf("statuses %v, want some calls served and the rest refused for the budget", statuses)
 	}
@@ -1317,6 +1335,92 @@ func TestServeTwoReplicasShareABudget(t *testing.T) {
 	}
 	if served != statuses[http.StatusOK] || spent > int64(budgetUSD*1e9) {
 		t.Fatalf("%d calls spent %d nano-USD of a %v USD budget", served, spent, budgetUSD)
+	}
+}
+
+// Two replicas on one Postgres share a target's max_concurrency: with calls arriving at both,
+// the upstream never runs more than the cap at once, and with no queue the rest are told the
+// target is busy. No budget or profile is set, so the cap alone makes the shared counters.
+func TestServeTwoReplicasShareATargetCap(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	release := make(chan struct{})
+	var running, most atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := running.Add(1)
+		defer running.Add(-1)
+		for {
+			m := most.Load()
+			if n <= m || most.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	defer up.Close()
+	const limit, calls = 2, 6
+	cfg := &config.Bootstrap{
+		Store:     config.Store{Postgres: dsn},
+		LogLevel:  "error",
+		Providers: []config.Provider{{Name: "gpu", Type: "openai", BaseURL: up.URL, APIKey: "sk-test"}},
+		Routes:    []config.Route{{Match: "*", Targets: []config.Target{{Provider: "gpu", MaxConcurrency: limit}}}},
+	}
+	listen := func() net.Listener {
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ln
+	}
+	first, second := listen(), listen()
+	key, stopFirst := startServe(t, cfg, first)
+	defer stopFirst()
+	defer startReplica(t, cfg, second)()
+	// Deferred last, so it runs first: on any failure the calls held upstream end before
+	// the replicas stop, rather than holding them up until their shutdown timeout.
+	free := sync.OnceFunc(func() { close(release) })
+	defer free()
+
+	type answer struct {
+		status int
+		body   string
+	}
+	answers := make(chan answer, calls)
+	for i := range calls {
+		addr := []net.Listener{first, second}[i%2].Addr().String()
+		go func() {
+			status, body, err := tryPostChat(addr, key, `{"model":"m","messages":[{"role":"user","content":"ping"}]}`)
+			if err != nil {
+				body = []byte(err.Error())
+			}
+			answers <- answer{status, string(body)}
+		}()
+	}
+	// The calls over the cap are answered while the others still hold their slots. With a
+	// cap counted per replica more calls run, and fewer come back before the release.
+	deadline := time.After(20 * time.Second)
+	for i := range calls - limit {
+		select {
+		case a := <-answers:
+			if a.status != http.StatusTooManyRequests || !strings.Contains(a.body, "upstream_busy") {
+				t.Fatalf("a call over the cap got %d: %s", a.status, a.body)
+			}
+		case <-deadline:
+			t.Fatalf("%d calls were turned away, want %d; the upstream ran %d at once", i, calls-limit, most.Load())
+		}
+	}
+	free()
+	for range limit {
+		if a := <-answers; a.status != http.StatusOK {
+			t.Fatalf("a call under the cap got %d: %s", a.status, a.body)
+		}
+	}
+	if n := most.Load(); n > limit {
+		t.Fatalf("the upstream ran %d calls at once, cap %d", n, limit)
 	}
 }
 
@@ -1430,6 +1534,85 @@ func TestLoadLive(t *testing.T) {
 	badAllow := &config.Bootstrap{Providers: []config.Provider{{Name: "p", Type: "echo"}}, Routes: []config.Route{{Match: "*", Allow: []string{"group:x"}, Targets: []config.Target{{Provider: "p"}}}}}
 	if _, err := loadLive(badAllow, http.DefaultClient, &limiterSource{}); err == nil {
 		t.Fatal("a route with an unknown allow entry loaded")
+	}
+}
+
+// askedSlots is a shared counter store that records the slots asked of it.
+type askedSlots struct {
+	limits.Store
+	asked atomic.Int64
+}
+
+func (a *askedSlots) Acquire(context.Context, string, int64) (bool, func(), error) {
+	a.asked.Add(1)
+	return true, func() {}, nil
+}
+
+// A target cap makes the limit counters even with no budget or profile, and the router counts
+// its slots in them when they are shared, so every replica keeps to one cap. Counters in this
+// process alone leave the cap to the router's own count.
+func TestLoadLiveSharesTargetSlots(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		cap       int
+		budget    bool
+		shared    bool
+		wantBuilt bool
+		wantAsked int64
+	}{
+		{"no cap and no limits", 0, false, true, false, 0},
+		{"a cap alone", 2, false, true, true, 1},
+		{"a cap and a budget", 2, true, true, true, 1},
+		// Counters in this process would only put every call through the limiter.
+		{"a cap on local counters", 2, false, false, false, 0},
+		{"a cap and a budget on local counters", 2, true, false, true, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &askedSlots{}
+			built := false
+			src := &limiterSource{build: func(lc limits.Config) (*limits.Limiter, func(), error) {
+				built = true
+				if !tt.shared {
+					return limits.New(lc, limits.NewMemoryStore(), time.Now), func() {}, nil
+				}
+				return limits.New(lc, &limits.Failover{Shared: store, Local: limits.NewMemoryStore()}, time.Now), func() {}, nil
+			}}
+			cfg := &config.Bootstrap{
+				Providers: []config.Provider{{Name: "gpu", Type: "vllm", BaseURL: "http://192.0.2.1:8000/v1"}},
+				Routes:    []config.Route{{Match: "*", Targets: []config.Target{{Provider: "gpu", MaxConcurrency: tt.cap}}}},
+			}
+			if tt.budget {
+				cfg.Budgets = []config.BudgetConfig{{Subject: "user:*", Period: "monthly", LimitUSD: 1}}
+			}
+			if tt.shared {
+				// Never dialled: build stands in for opening the counters.
+				cfg.Store.Postgres = "postgres://unused"
+			}
+			l, err := loadLive(cfg, http.DefaultClient, src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if built != tt.wantBuilt {
+				t.Fatalf("counters built %v, want %v", built, tt.wantBuilt)
+			}
+			// With nothing to limit, calls skip the limiter and its estimate of the input,
+			// which reads the whole body, even when the counters were made for a cap.
+			if (l.limiter != nil) != tt.budget {
+				t.Fatalf("limiter %v with budget %v", l.limiter != nil, tt.budget)
+			}
+			p, err := l.router.Plan("m")
+			if err != nil {
+				t.Fatal(err)
+			}
+			release, ok, err := l.router.Take(t.Context(), p.Targets[0])
+			if !ok || err != nil {
+				t.Fatalf("Take = %v, %v", ok, err)
+			}
+			release()
+			if n := store.asked.Load(); n != tt.wantAsked {
+				t.Fatalf("the shared store was asked %d times, want %d", n, tt.wantAsked)
+			}
+		})
 	}
 }
 

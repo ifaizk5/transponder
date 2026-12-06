@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/raven-clown/transponder/internal/auth"
+	"github.com/raven-clown/transponder/internal/limits"
 	"github.com/raven-clown/transponder/internal/provider/gemini"
 	"github.com/raven-clown/transponder/internal/router"
 	"github.com/raven-clown/transponder/internal/server"
@@ -635,6 +637,156 @@ func TestSlotReleasedOnEveryExit(t *testing.T) {
 				time.Sleep(time.Millisecond)
 			}
 		})
+	}
+}
+
+// downSlots is a shared slot store that refuses the first refusals asks and then fails, as
+// one that goes down while a call waits.
+type downSlots struct{ refusals atomic.Int64 }
+
+func (d *downSlots) Acquire(context.Context, string, int64) (bool, func(), error) {
+	if d.refusals.Add(-1) >= 0 {
+		return false, func() {}, nil
+	}
+	return false, func() {}, limits.ErrStore
+}
+
+// When the shared slot store fails and on_store_error is deny, the call is refused as
+// overloaded, the answer a limit the store cannot check gets, and no provider is called. A
+// target with no cap needs no slot, so it still serves the call, as a call no limit applies
+// to is served under deny.
+func TestSlotStoreDown(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		refusals int64
+		queue    time.Duration
+		// bCap is the cap of the second target, -1 for none in the route.
+		bCap   int
+		served bool
+		// path and body default to a non-streamed chat call.
+		path, body string
+	}{
+		{"on take, with an uncapped target after", 0, 0, 0, true, "", ""},
+		{"on take, with only capped targets", 0, 0, 1, false, "", ""},
+		{"while queued", 1, time.Minute, -1, false, "", ""},
+		// The answer is decided before any attempt, so a stream gets it as JSON, not events.
+		{"streamed chat", 0, 0, 1, false, "/v1/chat/completions", chatStreamPing},
+		{"streamed chat while queued", 1, time.Minute, -1, false, "/v1/chat/completions", chatStreamPing},
+		{"streamed messages", 0, 0, 1, false, "/v1/messages", messagesStreamPing},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := countedUpstream(t, status(200, okChat))
+			b := countedUpstream(t, status(200, okChat))
+			targets := []router.Target{oneSlot(oaTarget("a", "", a))}
+			if tt.bCap >= 0 {
+				tb := oaTarget("b", "", b)
+				tb.MaxConcurrency = tt.bCap
+				targets = append(targets, tb)
+			}
+			routes := route("m", targets...)
+			routes[0].QueueTimeout = tt.queue
+			r := router.New(routes)
+			store := &downSlots{}
+			store.refusals.Store(tt.refusals)
+			r.SetSlotStore(store)
+			e := setupMetered(t, nil, withRouter(r))
+			var rec *httptest.ResponseRecorder
+			if tt.path == "" {
+				rec = e.chat(t, ping)
+			} else {
+				rec = e.call(http.MethodPost, tt.path, e.keys[auth.RoleMember], tt.body)
+			}
+			if tt.served {
+				if rec.Code != http.StatusOK || rec.Header().Get("X-Transponder-Provider") != "b" || a.calls.Load() != 0 {
+					t.Fatalf("status %d from %q, calls on a %d: %s", rec.Code, rec.Header().Get("X-Transponder-Provider"), a.calls.Load(), rec.Body)
+				}
+				return
+			}
+			if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
+				t.Fatalf("status %d, Retry-After %q: %s", rec.Code, rec.Header().Get("Retry-After"), rec.Body)
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+				t.Fatalf("content type %q: %s", ct, rec.Body)
+			}
+			// Both dialects carry the code, as the limiter's answer for a store it cannot reach does.
+			if code := errorCode(t, result{status: rec.Code, body: rec.Body.Bytes()}); code != "overloaded" {
+				t.Fatalf("error code %q: %s", code, rec.Body)
+			}
+			if a.calls.Load()+b.calls.Load() != 0 {
+				t.Fatal("a provider was called")
+			}
+			wantMetrics(t, e.scrape(t), `transponder_limited_total{reason="overloaded"} 1`)
+		})
+	}
+}
+
+// slowSlots is a shared slot store still at work when the call's deadline passes; it gives
+// back the context's error, as limits.Failover does for a call whose context ended.
+type slowSlots struct{}
+
+func (slowSlots) Acquire(ctx context.Context, _ string, _ int64) (bool, func(), error) {
+	<-ctx.Done()
+	return false, func() {}, ctx.Err()
+}
+
+// A call whose own deadline passes while it asks the shared store for a slot ran out of
+// time; the store is not down. It gets the answer a wait that outlasts the request gets.
+func TestSlotTakeOutlivesRequest(t *testing.T) {
+	up := countedUpstream(t, status(200, okChat))
+	r := router.New(route("m", oneSlot(oaTarget("a", "", up))))
+	r.SetSlotStore(slowSlots{})
+	e := setupMetered(t, nil, func(d *server.Deps) { d.Router, d.RequestTimeout = r, 50*time.Millisecond })
+	rec := e.chat(t, ping)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if code := errorCode(t, result{status: rec.Code, body: rec.Body.Bytes()}); code != "upstream_busy" {
+		t.Fatalf("error code %q", code)
+	}
+	if got := e.scrape(t); strings.Contains(got, `reason="overloaded"`) {
+		t.Fatal("a call that ran out of time was counted as a store outage")
+	}
+}
+
+const chatStreamPing = `{"model":"m","stream":true,"messages":[{"role":"user","content":"ping"}]}`
+
+// hangSlots refuses the first ask, so the call queues, and then works until the ask's context
+// ends, as a store blocked on a lock does.
+type hangSlots struct{ asked atomic.Int64 }
+
+func (h *hangSlots) Acquire(ctx context.Context, _ string, _ int64) (bool, func(), error) {
+	if h.asked.Add(1) == 1 {
+		return false, func() {}, nil
+	}
+	<-ctx.Done()
+	return false, func() {}, ctx.Err()
+}
+
+// A queued call whose queue_timeout passes while it asks the shared store waited too long
+// for a slot; the store is not down, and the call is not held until its caller leaves.
+func TestSlotWaitOutlivesQueue(t *testing.T) {
+	up := countedUpstream(t, status(200, okChat))
+	routes := route("m", oneSlot(oaTarget("a", "", up)))
+	routes[0].QueueTimeout = 50 * time.Millisecond
+	r := router.New(routes)
+	r.SetSlotStore(&hangSlots{})
+	e := setupMetered(t, nil, withRouter(r))
+	got := make(chan *httptest.ResponseRecorder, 1)
+	go func() { got <- e.chat(t, ping) }()
+	var rec *httptest.ResponseRecorder
+	select {
+	case rec = <-got:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call was still waiting on the store long after its queue_timeout")
+	}
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if code := errorCode(t, result{status: rec.Code, body: rec.Body.Bytes()}); code != "upstream_busy" {
+		t.Fatalf("error code %q", code)
+	}
+	if got := e.scrape(t); strings.Contains(got, `reason="overloaded"`) {
+		t.Fatal("a call that waited out its queue was counted as a store outage")
 	}
 }
 

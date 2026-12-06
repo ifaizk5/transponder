@@ -173,7 +173,7 @@ func TestLimiterSource(t *testing.T) {
 	lc := limits.Config{Budgets: []limits.Budget{{Subject: "user:*", Window: limits.Month, LimitNUSD: 1}}}
 	boom := errors.New("boom")
 	failing := &limiterSource{build: func(limits.Config) (*limits.Limiter, func(), error) { return nil, nil, boom }}
-	if _, err := failing.limiter(lc); !errors.Is(err, boom) {
+	if _, err := failing.limiter(lc, false); !errors.Is(err, boom) {
 		t.Fatalf("err = %v", err)
 	}
 	builds, stops := 0, 0
@@ -181,16 +181,21 @@ func TestLimiterSource(t *testing.T) {
 		builds++
 		return limits.New(lc, limits.NewMemoryStore(), time.Now), func() { stops++ }, nil
 	}}
-	if l, err := s.limiter(limits.Config{}); l != nil || err != nil {
+	if l, err := s.limiter(limits.Config{}, false); l != nil || err != nil {
 		t.Fatalf("nothing limited: %v, %v", l, err)
 	}
 	for range 2 {
-		if l, err := s.limiter(lc); l == nil || err != nil {
+		if l, err := s.limiter(lc, false); l == nil || err != nil {
 			t.Fatalf("limiter %v, %v", l, err)
 		}
 	}
-	if l, _ := s.limiter(limits.Config{}); l == nil {
-		t.Fatal("once made, the counters stay, so a budget added back starts from them")
+	// Once made, the counters stay, so a budget added back starts from them; with nothing to
+	// limit meanwhile, calls get no limiter.
+	if l, _ := s.limiter(limits.Config{}, true); l != nil || s.base == nil {
+		t.Fatalf("nothing limited after a budget: limiter %v, counters kept %v", l, s.base != nil)
+	}
+	if l, _ := s.limiter(lc, false); l == nil {
+		t.Fatal("a budget added back has no limiter")
 	}
 	s.close()
 	if builds != 1 || stops != 1 {

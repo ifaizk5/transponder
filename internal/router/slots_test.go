@@ -3,8 +3,13 @@ package router
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -394,11 +399,299 @@ func TestSlotsLeaveNoEntry(t *testing.T) {
 	}
 }
 
+// fakeSlots is a shared slot store with free slots left, as other replicas would leave it.
+type fakeSlots struct {
+	mu    sync.Mutex
+	free  int
+	err   error
+	asked []slotAsk
+}
+
+type slotAsk struct {
+	key   string
+	limit int64
+}
+
+func (f *fakeSlots) Acquire(_ context.Context, key string, limit int64) (bool, func(), error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.asked = append(f.asked, slotAsk{key, limit})
+	if f.err != nil {
+		return false, func() {}, f.err
+	}
+	// A cap of 0 has no slot to give, as the Postgres count finds.
+	if f.free <= 0 || limit <= 0 {
+		return false, func() {}, nil
+	}
+	f.free--
+	return true, sync.OnceFunc(func() {
+		f.mu.Lock()
+		f.free++
+		f.mu.Unlock()
+	}), nil
+}
+
+func (f *fakeSlots) set(free int, err error) {
+	f.mu.Lock()
+	f.free, f.err = free, err
+	f.mu.Unlock()
+}
+
+func (f *fakeSlots) asks() []slotAsk {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.asked)
+}
+
+// shared returns a router whose one target has cap 2 and counts its slots in a fake store,
+// and the channel that stands in for its poll ticker.
+func shared(t *testing.T, free int) (*Router, Resolved, *fakeSlots, chan time.Time) {
+	t.Helper()
+	r, targets := capped(t, 2)
+	store := &fakeSlots{free: free}
+	r.SetSlotStore(store)
+	ticks := make(chan time.Time)
+	r.newTicker = func(d time.Duration) (<-chan time.Time, func()) {
+		if d != 250*time.Millisecond {
+			t.Errorf("polls every %s", d)
+		}
+		return ticks, func() {}
+	}
+	return r, targets[0], store, ticks
+}
+
+func TestSharedSlots(t *testing.T) {
+	errDown := errors.New("store down")
+	type result struct {
+		res Resolved
+		err error
+	}
+	wait := func(r *Router, target Resolved, timeout time.Duration) chan result {
+		got := make(chan result, 1)
+		go func() {
+			res, release, err := r.Wait(t.Context(), []Resolved{target}, timeout)
+			if release != nil {
+				defer release()
+			}
+			got <- result{res, err}
+		}()
+		return got
+	}
+	tests := []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{"take asks the store with the target key and the cap", func(t *testing.T) {
+			r, gpu, store, _ := shared(t, 1)
+			take(t, r, gpu)
+			if _, ok, err := r.Take(t.Context(), gpu); ok || err != nil {
+				t.Fatalf("a take the store refused = %v, %v", ok, err)
+			}
+			want := []slotAsk{{"target:4:gpu1/m", 2}, {"target:4:gpu1/m", 2}}
+			if got := store.asks(); !slices.Equal(got, want) {
+				t.Fatalf("asked %v, want %v", got, want)
+			}
+		}},
+		{"a reload that removes the cap during take frees the call", func(t *testing.T) {
+			r, gpu, store, _ := shared(t, 1)
+			r.beforeTakeLock = func() {
+				next := New([]Route{{Match: "m", Targets: []Target{{Provider: echo.New("gpu1")}}}})
+				next.KeepHealth(r)
+			}
+			release, ok, err := r.Take(t.Context(), gpu)
+			if !ok || err != nil {
+				t.Fatalf("Take = %v, %v after the cap was removed", ok, err)
+			}
+			release()
+			if n := len(store.asks()); n != 0 {
+				t.Fatalf("asked the store %d times for a target with no cap", n)
+			}
+		}},
+		{"a call planned before the reload that brings the store counts in it", func(t *testing.T) {
+			// The first config had no cap, so no counters and no store; a reload adds both.
+			old, targets := capped(t, 0)
+			store := &fakeSlots{free: 1}
+			next := New([]Route{{Match: "m", Targets: []Target{{Provider: echo.New("gpu1"), MaxConcurrency: 2}}}})
+			next.SetSlotStore(store)
+			next.KeepHealth(old)
+			take(t, old, targets[0])
+			if _, _, err := old.Wait(t.Context(), targets, 0); !errors.Is(err, ErrBusy) {
+				t.Fatalf("Wait = %v with the store's one slot taken", err)
+			}
+			if n := len(store.asks()); n != 2 {
+				t.Fatalf("the store was asked %d times, want 2", n)
+			}
+		}},
+		{"a store error goes back to the caller of Take", func(t *testing.T) {
+			r, gpu, store, _ := shared(t, 1)
+			store.set(1, errDown)
+			if _, ok, err := r.Take(t.Context(), gpu); ok || !errors.Is(err, errDown) {
+				t.Fatalf("Take = %v, %v", ok, err)
+			}
+		}},
+		{"a caller whose context ended gets its error, not the store's", func(t *testing.T) {
+			r, gpu, store, _ := shared(t, 1)
+			store.set(1, errDown)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if _, ok, err := r.Take(ctx, gpu); ok || !errors.Is(err, context.Canceled) {
+				t.Fatalf("Take = %v, %v", ok, err)
+			}
+		}},
+		{"a store error goes back to the caller of Wait", func(t *testing.T) {
+			r, gpu, store, _ := shared(t, 0)
+			store.set(0, errDown)
+			if _, _, err := r.Wait(t.Context(), []Resolved{gpu}, time.Minute); !errors.Is(err, errDown) {
+				t.Fatalf("Wait = %v", err)
+			}
+		}},
+		{"wait asks again on every tick", func(t *testing.T) {
+			r, gpu, store, ticks := shared(t, 0)
+			got := wait(r, gpu, time.Minute)
+			waitForWaiters(t, r, gpu, 1)
+			for n := 2; n <= 3; n++ {
+				ticks <- time.Time{}
+				waitForAsks(t, store, n)
+			}
+			store.set(1, nil)
+			ticks <- time.Time{}
+			if res := <-got; res.err != nil || res.res.Provider.Name() != "gpu1" {
+				t.Fatalf("Wait = %+v", res)
+			}
+			if n := len(store.asks()); n != 4 {
+				t.Fatalf("asked %d times, want 4", n)
+			}
+		}},
+		{"a local release wakes the waiter at once", func(t *testing.T) {
+			r, gpu, _, _ := shared(t, 1)
+			release := take(t, r, gpu)
+			got := wait(r, gpu, time.Minute)
+			waitForWaiters(t, r, gpu, 1)
+			release()
+			if res := <-got; res.err != nil {
+				t.Fatalf("Wait = %v", res.err)
+			}
+		}},
+		{"calls one after another on one slot each get it", func(t *testing.T) {
+			// A slot is back in the store once its release returns, so a caller whose answer
+			// has ended finds it free on the next call.
+			r, gpu, _, _ := shared(t, 1)
+			for i := range 200 {
+				release, ok, err := r.Take(t.Context(), gpu)
+				if err != nil || !ok {
+					t.Fatalf("call %d: Take = %v, %v", i, ok, err)
+				}
+				release()
+			}
+		}},
+		{"a queued call survives a sweep of a full table", func(t *testing.T) {
+			// The slots are held on other replicas, so the entry holds only the queued call.
+			r, gpu, store, ticks := shared(t, 0)
+			got := wait(r, gpu, time.Minute)
+			waitForWaiters(t, r, gpu, 1)
+			for i := range 2 * maxHealth {
+				r.Report(Resolved{Provider: gpu.Provider, Model: "made-up-" + strconv.Itoa(i)}, false)
+			}
+			if r.health.sweeps == 0 || waiters(r, gpu) != 1 {
+				t.Errorf("%d sweeps, %d waiters after them", r.health.sweeps, waiters(r, gpu))
+			}
+			store.set(1, nil)
+			ticks <- time.Time{}
+			if res := <-got; res.err != nil {
+				t.Fatalf("Wait = %v", res.err)
+			}
+		}},
+		{"wait gives up at its timeout", func(t *testing.T) {
+			r, gpu, _, _ := shared(t, 0)
+			if _, _, err := r.Wait(t.Context(), []Resolved{gpu}, 0); !errors.Is(err, ErrBusy) {
+				t.Fatalf("Wait with no time = %v", err)
+			}
+			if _, _, err := r.Wait(t.Context(), []Resolved{gpu}, 10*time.Millisecond); !errors.Is(err, ErrBusy) {
+				t.Fatalf("Wait = %v", err)
+			}
+			if n := waiters(r, gpu); n != 0 || len(r.health.m) != 0 {
+				t.Fatalf("%d waiters and %d entries left", n, len(r.health.m))
+			}
+		}},
+		{"a target with no cap never asks", func(t *testing.T) {
+			r, targets := capped(t, 0)
+			store := &fakeSlots{}
+			r.SetSlotStore(store)
+			take(t, r, targets[0])
+			if n := len(store.asks()); n != 0 {
+				t.Fatalf("asked %d times", n)
+			}
+		}},
+		{"held slots show on the status page", func(t *testing.T) {
+			r, gpu, _, _ := shared(t, 1)
+			release := take(t, r, gpu)
+			if got := r.Upstreams(); len(got) != 1 || got[0].MaxConcurrency != 2 {
+				t.Fatalf("upstreams %+v", got)
+			}
+			release()
+			if n := len(r.health.m); n != 0 {
+				t.Fatalf("%d entries left", n)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, tt.run)
+	}
+}
+
+// A caller's model name has no length bound, and a key past what the store's index takes
+// would fail as an outage, so a long one is hashed: bounded, and still one key per name.
+func TestSlotKey(t *testing.T) {
+	gpu := echo.New("gpu1")
+	long := strings.Repeat("m", maxKeyModel+1)
+	hashed := func(model string) string {
+		sum := sha256.Sum256([]byte(model))
+		return "target:4:gpu1/sha256:" + hex.EncodeToString(sum[:])
+	}
+	for _, tt := range []struct {
+		name, model, want string
+	}{
+		{"a short name is kept", "qwen3-32b", "target:4:gpu1/qwen3-32b"},
+		{"a name at the bound is kept", long[:maxKeyModel], "target:4:gpu1/" + long[:maxKeyModel]},
+		{"a longer name is hashed", long, hashed(long)},
+		{"a huge name is hashed", strings.Repeat("x", 1<<20), hashed(strings.Repeat("x", 1<<20))},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := slotKey(Resolved{Provider: gpu, Model: tt.model}); got != tt.want {
+				t.Fatalf("key %.80q (%d bytes), want %.80q", got, len(got), tt.want)
+			}
+		})
+	}
+	if slotKey(Resolved{Provider: gpu, Model: long}) == slotKey(Resolved{Provider: gpu, Model: long + "x"}) {
+		t.Fatal("two long names share a key")
+	}
+	// Provider names may hold a slash too, and model names often do.
+	if slotKey(Resolved{Provider: echo.New("a/b"), Model: "c"}) == slotKey(Resolved{Provider: echo.New("a"), Model: "b/c"}) {
+		t.Fatal("provider a/b with model c and provider a with model b/c share a key")
+	}
+	// A short name that looks like a hashed one must not take that long name's slots.
+	if fake := strings.TrimPrefix(hashed(long), "target:4:gpu1/"); slotKey(Resolved{Provider: gpu, Model: fake}) == hashed(long) {
+		t.Fatal("a model named like a hash shares the long name's key")
+	}
+}
+
+// waitForAsks waits until the store has been asked n times.
+func waitForAsks(t *testing.T, store *fakeSlots, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(store.asks()) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("asked %d times, want %d", len(store.asks()), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func waiters(r *Router, t Resolved) int {
 	r.health.mu.Lock()
 	defer r.health.mu.Unlock()
 	if h := r.health.m[healthKey(t)]; h != nil {
-		return len(h.waiters)
+		return len(h.waiters) + len(h.pollers)
 	}
 	return 0
 }

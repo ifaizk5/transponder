@@ -323,8 +323,14 @@ func loadLive(cfg *config.Bootstrap, client *http.Client, limiters *limiterSourc
 		return live{}, err
 	}
 	l := live{router: rt}
-	if l.limiter, err = limiters.limiter(lc); err != nil {
+	// A cap needs the counters only to share its slots; counters in this process would just
+	// put every call through the limiter.
+	sharedCaps := hasCaps(cfg) && cfg.SharedLimits() && cfg.Store.Postgres != ""
+	if l.limiter, err = limiters.limiter(lc, sharedCaps); err != nil {
 		return live{}, err
+	}
+	if s := limiters.slots(); s != nil {
+		rt.SetSlotStore(s)
 	}
 	// Last, since from here the routes' caps are the ones calls on the old router take
 	// their slots under.
@@ -395,11 +401,12 @@ type limiterSource struct {
 	prober *router.Prober
 }
 
-// limiter returns a limiter for lc on the kept counters, or nil when nothing is limited and
-// there are no counters yet. Loads are serialised by the reloader, so it takes no lock.
-func (s *limiterSource) limiter(lc limits.Config) (*limits.Limiter, error) {
+// limiter returns a limiter for lc on the kept counters, or nil when nothing is limited. capped says a target has max_concurrency and the counters will
+// be shared, so they hold its slots. Loads are serialised by the reloader, so it takes no
+// lock.
+func (s *limiterSource) limiter(lc limits.Config, capped bool) (*limits.Limiter, error) {
 	if s.base == nil {
-		if lc.Empty() || s.build == nil {
+		if (lc.Empty() && !capped) || s.build == nil {
 			return nil, nil
 		}
 		base, stop, err := s.build(lc)
@@ -408,7 +415,37 @@ func (s *limiterSource) limiter(lc limits.Config) (*limits.Limiter, error) {
 		}
 		s.base, s.stop = base, stop
 	}
+	// The counters stay for a limit added back, but with nothing to limit calls skip the
+	// limiter, whose estimate of the input reads the whole body.
+	if lc.Empty() {
+		return nil, nil
+	}
 	return s.base.WithConfig(lc), nil
+}
+
+// slots returns the shared counters, with on_store_error applied, for the router to count
+// target slots in, or nil when the counters are this process's own: the router's count is
+// the same and keeps its queue in order.
+func (s *limiterSource) slots() router.SlotStore {
+	if s.base == nil {
+		return nil
+	}
+	if f, ok := s.base.Store().(*limits.Failover); ok {
+		return f
+	}
+	return nil
+}
+
+// hasCaps reports whether a target of cfg has max_concurrency.
+func hasCaps(cfg *config.Bootstrap) bool {
+	for _, r := range cfg.Routes {
+		for _, t := range r.Targets {
+			if t.MaxConcurrency > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *limiterSource) close() {
