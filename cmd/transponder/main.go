@@ -322,11 +322,13 @@ func loadLive(cfg *config.Bootstrap, client *http.Client, limiters *limiterSourc
 	if err != nil {
 		return live{}, err
 	}
-	rt.KeepHealth(limiters.router)
 	l := live{router: rt}
 	if l.limiter, err = limiters.limiter(lc); err != nil {
 		return live{}, err
 	}
+	// Last, since from here the routes' caps are the ones calls on the old router take
+	// their slots under.
+	rt.KeepHealth(limiters.router)
 	limiters.router = rt
 	if p := limiters.prober; p != nil {
 		rt.SetProber(p)
@@ -511,13 +513,13 @@ func buildRouter(cfg *config.Bootstrap, client *http.Client) (*router.Router, er
 		if err != nil {
 			return nil, fmt.Errorf("route %q: %w", r.Match, err)
 		}
-		rt := router.Route{Match: r.Match, Access: access, Params: policy}
+		rt := router.Route{Match: r.Match, Access: access, Params: policy, QueueTimeout: r.QueueTimeout}
 		for _, t := range r.Targets {
 			target, ok := providers[t.Provider]
 			if !ok {
 				return nil, fmt.Errorf("route %q uses provider %q, which is not declared", r.Match, t.Provider)
 			}
-			target.Model, target.Tier, target.Weight = t.Model, t.TierOrZero(), t.WeightOrZero()
+			target.Model, target.Tier, target.Weight, target.MaxConcurrency = t.Model, t.TierOrZero(), t.WeightOrZero(), t.MaxConcurrency
 			rt.Targets = append(rt.Targets, target)
 		}
 		routes = append(routes, rt)

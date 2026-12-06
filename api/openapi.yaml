@@ -952,6 +952,8 @@ components:
               provider: { type: string }
               model: { type: string, description: The model sent upstream. }
               in_flight: { type: integer, description: "Calls running now, to the end of the answer or stream: on a call's first target from when it was planned, on a later one from the start of that attempt." }
+              max_concurrency: { type: integer, description: "The target's cap, while this replica holds slots on it or calls wait for one. Absent otherwise, and for a target without a cap." }
+              queued: { type: integer, description: Calls on this replica waiting for a slot on this target. Present with max_concurrency. }
               up: { type: boolean, description: "Whether the provider's health checks pass. Present for a provider with a health check only." }
               checked_at: { type: string, format: date-time, description: When the latest probe ended. Absent before the first. }
               last_failure: { type: string, enum: [connect, timeout, status_5xx], description: "Why the latest probe failed. Absent once a probe has passed since. It never holds the provider's error text." }
@@ -1148,6 +1150,10 @@ components:
           minimum: 1
           maximum: 1000
           description: The target's share of the calls running at once in its tier, so calls that never overlap all go to the heaviest target. Left out means 1; 0, or a weight on a route without tiers, is refused with 400 `invalid_config`.
+        max_concurrency:
+          type: integer
+          minimum: 0
+          description: The most attempts that may run on this provider and model at once on each replica. A call that finds it full moves on to the next target. Left out or 0 means no cap. Every route that names the same provider and model must give it the same cap, or the write is refused with invalid_config.
 
     ParamBound:
       type: object
@@ -1189,11 +1195,16 @@ components:
         targets:
           type: array
           items: { $ref: "#/components/schemas/Target" }
+        queue_timeout: { $ref: "#/components/schemas/QueueTimeout" }
         version: { type: integer }
         source: { type: string, enum: [api, file] }
         managed_by_file: { type: boolean }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+
+    QueueTimeout:
+      type: string
+      description: How long a call waits for a slot when every target of the route is at its max_concurrency, as a Go duration such as `20s`. The call's own `settings.request_timeout` also ends the wait, with the same answer. Left out or `0s` answers 429 `upstream_busy` at once. Written in any spelling Go reads, it is stored and shown in Go's own, so `20000ms` reads back as `20s`.
 
     RouteCreate:
       type: object
@@ -1208,6 +1219,7 @@ components:
         targets:
           type: array
           items: { $ref: "#/components/schemas/Target" }
+        queue_timeout: { $ref: "#/components/schemas/QueueTimeout" }
         position: { type: integer, minimum: 0 }
 
     RoutePatch:
@@ -1222,6 +1234,7 @@ components:
         targets:
           type: array
           items: { $ref: "#/components/schemas/Target" }
+        queue_timeout: { $ref: "#/components/schemas/QueueTimeout" }
         position: { type: integer, minimum: 0 }
 
     Budget:

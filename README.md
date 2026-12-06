@@ -478,6 +478,8 @@ Set `tier` on every target of a route or on none. `GET /admin/v1/routes/resolve?
 
 A provider with `health_check: {interval: 10s}` is probed with `GET {base_url}/models` and no key. Two failed probes in a row put its targets last in every route until a probe passes, so calls stop reaching a dead server before they wait on it. See [configuration](docs/configuration.md#providers).
 
+`max_concurrency` on a target caps the attempts running on it at once on each replica, so a server gets no more calls than it batches well. A call that finds it full moves on to the next target. With `queue_timeout: 20s` on the route, a call that finds every target full waits up to 20 seconds for a slot, first in, first out; with none in time, or with no `queue_timeout`, it gets 429 `upstream_busy` with `Retry-After: 1`. Give a provider and model the same cap on every route that names it. See [configuration](docs/configuration.md#routes).
+
 ### Images
 
 Chat requests can carry images on both endpoints: `image_url` parts on `/v1/chat/completions`, as a URL or a `data:image/...;base64,` URL, and image blocks on `/v1/messages`, as a `url` or `base64` source. Text and images reach the provider in the order they were sent.
@@ -793,7 +795,7 @@ ops_listen_addr: ":9464"
 | `transponder_requests_total` | `endpoint`, `route`, `provider`, `model`, `code` | Requests answered. `endpoint` is `chat.completions`, `messages`, `messages.count_tokens`, `responses`, `embeddings`, `models`, `usage`, or `other` for a path the gateway does not serve. `provider` and `model` are the target that answered, and are empty when the request ended before a provider was asked (a 401, a 404, a limit). |
 | `transponder_request_duration_seconds` | `endpoint`, `route` | Histogram of the time from the request arriving to the last byte of the answer, streams included. |
 | `transponder_inflight_requests` | | Requests being served now. |
-| `transponder_limited_total` | `reason` | Requests refused by a limit or a budget: `rate_limited`, `concurrency_limited`, `quota_exceeded`, `budget_exceeded`, `input_too_large`. |
+| `transponder_limited_total` | `reason` | Requests refused by a limit or a budget: `rate_limited`, `concurrency_limited`, `quota_exceeded`, `budget_exceeded`, `input_too_large`, and `upstream_busy` for a call that found every target at its `max_concurrency` and got no slot in time. |
 | `transponder_auth_refused_total` | `reason` | Credentials refused: `missing`, `unknown_key`, `disabled_key`, `expired_key`, `bad_token`, `wrong_issuer`, `wrong_audience`, `expired_token`. Every reason is 0 from the start. No label holds a key, a user or a token. |
 | `transponder_events_dropped_total` | `sink` | Usage records that could not be written (`sql`) and spans that could not be exported (`otlp`). |
 | `transponder_tokens_total` | `direction`, `provider`, `model` | Tokens used. `direction` is `input`, `output`, `cache_read`, `cache_write` or `reasoning`. |
@@ -801,7 +803,9 @@ ops_listen_addr: ":9464"
 | `transponder_upstream_duration_seconds` | `provider`, `model` | Histogram of the time one attempt on a provider took. |
 | `transponder_upstream_inflight` | `provider`, `model` | Attempts running on a target on this replica, from their start to the end of the answer or stream. |
 | `transponder_upstream_up` | `provider` | 1 while a provider's health checks pass, 0 once two in a row have failed. Only providers with a `health_check` have a series. |
-| `transponder_fallbacks_total` | `route`, `from`, `to`, `reason` | Moves to the next target of a route. `reason` is `server_error`, `rate_limited`, `timeout`, `unreachable`, `auth`, `unsupported` or `error`. |
+| `transponder_queued_requests` | `route` | Calls on this replica waiting for a slot because every target of their route is at its `max_concurrency`. |
+| `transponder_queue_wait_seconds` | `route` | Histogram of how long a call waited before a target took it. Calls that gave up are not counted. |
+| `transponder_fallbacks_total` | `route`, `from`, `to`, `reason` | Moves from one target of a route to another, counted once the other has run an attempt for the call, whether it answers or fails, so `to` is the target that took it; one that refuses the request before sending it is passed over. A call that ends with no other attempt counts no move. `reason` is `server_error`, `rate_limited`, `timeout`, `unreachable`, `auth`, `unsupported`, `busy` (the target was at its `max_concurrency`) or `error`. |
 | `transponder_unpriced_requests_total` | | Calls on a model that has no price. |
 | `transponder_config_reloads_total` | `result` | Reloads of the runtime config: `ok` for a new version swapped in, `failed` for one that could not be read or loaded, counted on every check while it stays that way. |
 | `transponder_build_info` | `version` | Always 1. |

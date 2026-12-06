@@ -32,6 +32,8 @@ type Target struct {
 	Tier int
 	// Weight is how much of a tier's calls a target takes, relative to the others. Zero is 1.
 	Weight int
+	// MaxConcurrency caps the attempts running on the target. Zero is no cap.
+	MaxConcurrency int
 }
 
 // Route sends models matching Match, an exact name or a glob, to its targets in order, for the
@@ -41,6 +43,8 @@ type Route struct {
 	Access  Access
 	Params  *params.Policy
 	Targets []Target
+	// QueueTimeout is how long a call waits for a slot when every target it has left is full.
+	QueueTimeout time.Duration
 }
 
 // Resolved is the target chosen for one call.
@@ -54,6 +58,10 @@ type Resolved struct {
 	// model and the route matches by wildcard. Metrics use it to keep such names off labels.
 	ModelFromCaller bool
 	Tier, Weight    int
+	MaxConcurrency  int
+	// Failing is set when the plan put the target last for being in cooldown or found down
+	// by a health check.
+	Failing bool
 }
 
 // Plan is the targets to try for one call, in order, who may make the call and the route's
@@ -63,6 +71,8 @@ type Plan struct {
 	Access  Access
 	Params  *params.Policy
 	Targets []Resolved
+	// QueueTimeout is the route's wait for a slot when every target left is full.
+	QueueTimeout time.Duration
 }
 
 // Defaults for the cooldown of a target that keeps failing.
@@ -82,16 +92,25 @@ type health struct {
 	route string
 	// inflight is the number of attempts running on the target.
 	inflight int
+	// slots is the number of slots taken under the cap, cap the cap last asked for, and
+	// waiters the calls queued for a slot, first come first.
+	slots   int
+	cap     int
+	waiters []*waiter
 }
 
 // idle reports whether the entry holds nothing worth keeping once its cooldown is over.
-func (h *health) idle() bool { return h.inflight <= 0 && h.fails == 0 }
+func (h *health) idle() bool {
+	return h.inflight <= 0 && h.fails == 0 && h.slots <= 0 && len(h.waiters) == 0
+}
 
 // healthTable is the failure record and the running attempts of targets, which routers built
 // by a reload share.
 type healthTable struct {
 	mu sync.Mutex
 	m  map[targetKey]*health
+	// newest is the last router to share the table, whose caps are the ones in force.
+	newest atomic.Pointer[Router]
 	// sweepAt is the size that starts the next sweep, 0 for maxHealth, and sweeps counts them
 	// for tests.
 	sweepAt, sweeps int
@@ -110,8 +129,14 @@ type Router struct {
 	// cool is read on every call, so it is swapped whole instead of guarded by a lock.
 	cool   atomic.Pointer[cooldownSettings]
 	health *healthTable
-	intn   func(n int) int
-	prober *Prober
+	// caps holds the cap of each target that names its model, for calls planned on an older
+	// router to take their slots under.
+	caps map[targetKey]int
+	// beforeTakeLock, set only by a test, runs in Take between reading the cap and taking
+	// the lock, where a reload can land.
+	beforeTakeLock func()
+	intn           func(n int) int
+	prober         *Prober
 }
 
 type cooldownSettings struct {
@@ -130,9 +155,23 @@ func New(routes []Route) *Router {
 		routes: make([]Route, len(routes)), globs: make([]*regexp.Regexp, len(routes)),
 		wild: make([]bool, len(routes)), pooled: make([]bool, len(routes)),
 		health: &healthTable{m: map[targetKey]*health{}}, intn: rand.IntN,
+		caps: map[targetKey]int{},
 	}
+	r.health.newest.Store(r)
 	r.cool.Store(&cooldownSettings{failures: DefaultCooldownFailures, cooldown: DefaultCooldown, now: time.Now})
 	for i, rt := range routes {
+		for _, t := range rt.Targets {
+			// Config validation refuses two caps for one provider and model; should a
+			// router be built without it, the strictest holds.
+			if t.Model != "" {
+				key := targetKey{t.Provider.Name(), t.Model}
+				if n, ok := r.caps[key]; ok {
+					r.caps[key] = stricter(n, t.MaxConcurrency)
+				} else {
+					r.caps[key] = t.MaxConcurrency
+				}
+			}
+		}
 		rt.Targets, r.pooled[i] = tiered(rt.Targets)
 		r.routes[i] = rt
 		r.wild[i] = strings.ContainsAny(rt.Match, "*?")
@@ -184,9 +223,75 @@ func (r *Router) SetCooldown(failures int, d time.Duration, now func() time.Time
 func (r *Router) KeepHealth(prev *Router) {
 	if prev == nil {
 		r.health = &healthTable{m: map[targetKey]*health{}}
-		return
+	} else {
+		r.health = prev.health
 	}
-	r.health = prev.health
+	tab := r.health
+	tab.newest.Store(r)
+	// Calls queued under an old cap get the room the new one makes now, not when a slot
+	// comes back, which a long stream may hold for minutes, and status shows the new cap.
+	tab.mu.Lock()
+	defer tab.mu.Unlock()
+	for key, h := range tab.m {
+		if len(h.waiters) == 0 && h.slots <= 0 {
+			continue
+		}
+		n, ok := r.capFor(key.provider, key.model)
+		switch {
+		case !ok:
+		case n <= 0:
+			h.cap = 0
+			for tab.handOn(key, h) {
+				h.slots++
+			}
+		default:
+			tab.setCap(key, h, n)
+		}
+	}
+}
+
+// capOf is the cap t takes its slot under: the one of the newest router sharing r's table,
+// so a call planned before a reload neither brings back an old cap nor skips a new one.
+func (r *Router) capOf(t Resolved) int {
+	newest := r.health.newest.Load()
+	if newest == nil || newest == r {
+		return t.MaxConcurrency
+	}
+	// A target the newest config no longer has keeps the cap it was planned with, so the
+	// calls still running on it stay capped.
+	if n, ok := newest.capFor(t.Provider.Name(), t.Model); ok {
+		return n
+	}
+	return t.MaxConcurrency
+}
+
+// capFor returns the cap r gives a provider and model, and whether r has that target at all:
+// a target naming the model, or else one sending the caller's model on the route plan would
+// pick for it.
+func (r *Router) capFor(name, model string) (int, bool) {
+	if n, ok := r.caps[targetKey{name, model}]; ok {
+		return n, true
+	}
+	for i, g := range r.globs {
+		if len(r.routes[i].Targets) == 0 || !g.MatchString(model) {
+			continue
+		}
+		for _, rt := range r.routes[i].Targets {
+			if rt.Model == "" && rt.Provider.Name() == name {
+				return rt.MaxConcurrency, true
+			}
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+// stricter returns the stricter of two caps, where 0 is no cap.
+func stricter(a, b int) int {
+	if a <= 0 || b > 0 && b < a {
+		return b
+	}
+	return a
 }
 
 func (r *Router) settings() (failures int, cooldown time.Duration, now time.Time) {
@@ -217,7 +322,7 @@ func (r *Router) plan(model string, claim bool) (Plan, func(), error) {
 		if len(rt.Targets) == 0 || !r.globs[i].MatchString(model) {
 			continue
 		}
-		p := Plan{Route: rt.Match, Access: rt.Access, Params: rt.Params, Targets: make([]Resolved, 0, len(rt.Targets))}
+		p := Plan{Route: rt.Match, Access: rt.Access, Params: rt.Params, Targets: make([]Resolved, 0, len(rt.Targets)), QueueTimeout: rt.QueueTimeout}
 		wildcard, pooled := r.wild[i], r.pooled[i]
 		var cooling []Resolved
 		var loadBuf [8]int
@@ -232,9 +337,11 @@ func (r *Router) plan(model string, claim bool) (Plan, func(), error) {
 			res := Resolved{
 				Route: rt.Match, Provider: t.Provider, Type: t.Type, Free: t.Free, Model: up,
 				ModelFromCaller: t.Model == "" && wildcard, Tier: t.Tier, Weight: t.Weight,
+				MaxConcurrency: t.MaxConcurrency,
 			}
 			h, ok := r.health.m[healthKey(res)]
 			if (ok && now.Before(h.until)) || (probed && !r.prober.Up(res.Provider.Name())) {
+				res.Failing = true
 				cooling = append(cooling, res)
 				continue
 			}
@@ -358,7 +465,7 @@ func (tab *healthTable) entry(key targetKey, now time.Time) *health {
 	if len(tab.m) >= max(maxHealth, tab.sweepAt) {
 		tab.sweeps++
 		for k, e := range tab.m {
-			if !now.Before(e.until) && e.inflight <= 0 {
+			if !now.Before(e.until) && e.inflight <= 0 && e.slots <= 0 && len(e.waiters) == 0 {
 				delete(tab.m, k)
 			}
 		}
@@ -403,13 +510,17 @@ type Upstream struct {
 	Provider string
 	Model    string
 	InFlight int
+	// MaxConcurrency is the target's cap while it holds slots or calls wait for one, and
+	// Queued the calls waiting.
+	MaxConcurrency int
+	Queued         int
 	// Health is what the health checks of the provider found, nil when it is not probed.
 	Health *ProbeState
 }
 
-// Upstreams returns the targets with attempts running or a failure on record, and every
-// probed provider, sorted by provider and model. A probed provider with neither is listed
-// once with an empty model. It is a copy.
+// Upstreams returns the targets with attempts running, slots taken, calls queued or a
+// failure on record, and every probed provider, sorted by provider and model. A probed
+// provider with none of these is listed once with an empty model. It is a copy.
 func (r *Router) Upstreams() []Upstream {
 	var states map[string]ProbeState
 	if r.prober != nil {
@@ -421,6 +532,11 @@ func (r *Router) Upstreams() []Upstream {
 	seen := map[string]bool{}
 	for k, h := range tab.m {
 		u := Upstream{Provider: k.provider, Model: k.model, InFlight: h.inflight}
+		// With no slot held and no call waiting, the cap last asked for may be one a reload
+		// has removed.
+		if h.slots > 0 || len(h.waiters) > 0 {
+			u.MaxConcurrency, u.Queued = h.cap, len(h.waiters)
+		}
 		if st, ok := states[k.provider]; ok {
 			u.Health = &st
 		}

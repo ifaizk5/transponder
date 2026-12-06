@@ -21,6 +21,9 @@ type upstreamJSON struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
 	InFlight int    `json:"in_flight"`
+	// MaxConcurrency and Queued are shown for a target with a cap.
+	MaxConcurrency int  `json:"max_concurrency,omitempty"`
+	Queued         *int `json:"queued,omitempty"`
 	// The rest is set for a provider with a health check only.
 	Up          *bool   `json:"up,omitempty"`
 	CheckedAt   *string `json:"checked_at,omitempty"`
@@ -29,6 +32,9 @@ type upstreamJSON struct {
 
 func upstreamOf(u router.Upstream) upstreamJSON {
 	out := upstreamJSON{Provider: u.Provider, Model: u.Model, InFlight: u.InFlight}
+	if u.MaxConcurrency > 0 {
+		out.MaxConcurrency, out.Queued = u.MaxConcurrency, &u.Queued
+	}
 	if h := u.Health; h != nil {
 		out.Up, out.CheckedAt, out.LastFailure = &h.Up, optTime(h.CheckedAt), h.LastFailure
 	}

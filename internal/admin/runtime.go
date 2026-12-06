@@ -89,14 +89,16 @@ type targetBody struct {
 	// Tier and Weight are pointers so a 0 sent is refused rather than read as unset.
 	Tier   *int `json:"tier,omitempty"`
 	Weight *int `json:"weight,omitempty"`
+	// MaxConcurrency is 0 for no cap.
+	MaxConcurrency int `json:"max_concurrency,omitempty"`
 }
 
 func targetOf(t config.Target) targetBody {
-	return targetBody{Provider: t.Provider, Model: t.Model, Tier: t.Tier, Weight: t.Weight}
+	return targetBody{Provider: t.Provider, Model: t.Model, Tier: t.Tier, Weight: t.Weight, MaxConcurrency: t.MaxConcurrency}
 }
 
 func (t targetBody) config() config.Target {
-	return config.Target{Provider: t.Provider, Model: t.Model, Tier: t.Tier, Weight: t.Weight}
+	return config.Target{Provider: t.Provider, Model: t.Model, Tier: t.Tier, Weight: t.Weight, MaxConcurrency: t.MaxConcurrency}
 }
 
 type routeBody struct {
@@ -104,6 +106,36 @@ type routeBody struct {
 	Allow   []string      `json:"allow,omitempty"`
 	Params  params.Config `json:"params,omitempty"`
 	Targets []targetBody  `json:"targets"`
+	// QueueTimeout is a Go duration such as "20s", empty for none.
+	QueueTimeout string `json:"queue_timeout,omitempty"`
+}
+
+// routeOf is the stored body of a route from the file.
+func routeOf(r config.Route) routeBody {
+	b := routeBody{Match: r.Match, Allow: r.Allow, Params: r.Params}
+	if r.QueueTimeout > 0 {
+		b.QueueTimeout = r.QueueTimeout.String()
+	}
+	for _, t := range r.Targets {
+		b.Targets = append(b.Targets, targetOf(t))
+	}
+	return b
+}
+
+// config is the route a stored body describes.
+func (b routeBody) config() (config.Route, error) {
+	r := config.Route{Match: b.Match, Allow: b.Allow, Params: b.Params}
+	if b.QueueTimeout != "" {
+		d, err := time.ParseDuration(b.QueueTimeout)
+		if err != nil {
+			return r, err
+		}
+		r.QueueTimeout = d
+	}
+	for _, t := range b.Targets {
+		r.Targets = append(r.Targets, t.config())
+	}
+	return r, nil
 }
 
 type budgetBody struct {
@@ -159,11 +191,7 @@ func fileItems(cfg *config.Bootstrap) (map[string][]store.ConfigItem, error) {
 		}
 	}
 	for i, r := range cfg.Routes {
-		b := routeBody{Match: r.Match, Allow: r.Allow, Params: r.Params}
-		for _, t := range r.Targets {
-			b.Targets = append(b.Targets, targetOf(t))
-		}
-		if err := add(kindRoutes, fileID(i), int64(i+1)*routeStep, b); err != nil {
+		if err := add(kindRoutes, fileID(i), int64(i+1)*routeStep, routeOf(r)); err != nil {
 			return nil, err
 		}
 	}
@@ -354,9 +382,9 @@ func Runtime(ctx context.Context, st RuntimeStore, box *secrets.Box, file *confi
 		if err := json.Unmarshal(it.Body, &b); err != nil {
 			return nil, fmt.Errorf("route %q: %w", it.ID, err)
 		}
-		r := config.Route{Match: b.Match, Allow: b.Allow, Params: b.Params}
-		for _, t := range b.Targets {
-			r.Targets = append(r.Targets, t.config())
+		r, err := b.config()
+		if err != nil {
+			return nil, fmt.Errorf("route %q: %w", it.ID, err)
 		}
 		rc.Routes = append(rc.Routes, r)
 	}

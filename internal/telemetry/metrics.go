@@ -28,6 +28,8 @@ type Metrics struct {
 	cost        *Vec
 	upstream    *Vec
 	upInflight  *Vec
+	queued      *Vec
+	queueWait   *Vec
 	upstreamUp  *Vec
 	fallbacks   *Vec
 	unpriced    *Vec
@@ -65,6 +67,12 @@ func NewMetrics(version string) *Metrics {
 		upInflight: r.Gauge("transponder_upstream_inflight",
 			"Attempts running on a provider and model on this replica, from their start to the end of the answer or stream.",
 			"provider", "model"),
+		queued: r.Gauge("transponder_queued_requests",
+			"Calls on this replica waiting for a slot because every target of their route is at its max_concurrency, by route.",
+			"route"),
+		queueWait: r.Histogram("transponder_queue_wait_seconds",
+			"Time a call waited for a slot before a target took it, by route. Calls that gave up are not counted.",
+			durationBuckets, "route"),
 		upstreamUp: r.Gauge("transponder_upstream_up",
 			"1 while a provider's health checks pass and 0 once two in a row have failed, for providers with a health check only.",
 			"provider"),
@@ -229,6 +237,22 @@ func (m *Metrics) UpstreamInflight(provider, model string, delta int) {
 		return
 	}
 	m.upInflight.Add(float64(delta), provider, model)
+}
+
+// Queued changes the calls waiting for a slot on route by delta.
+func (m *Metrics) Queued(route string, delta int) {
+	if m == nil {
+		return
+	}
+	m.queued.Add(float64(delta), route)
+}
+
+// QueueWait records how long a call on route waited before a target took it.
+func (m *Metrics) QueueWait(route string, d time.Duration) {
+	if m == nil {
+		return
+	}
+	m.queueWait.Observe(d.Seconds(), route)
 }
 
 // UpstreamUp sets whether a probed provider is up.

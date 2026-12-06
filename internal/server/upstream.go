@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,10 +20,15 @@ import (
 
 // nativeTarget returns the target as a Native adapter when it speaks the caller's dialect.
 func nativeTarget(c *call, dialect string) (provider.Native, bool) {
-	if c.resolved.Provider.Dialect() != dialect {
+	return nativeOf(c.resolved.Provider, dialect)
+}
+
+// nativeOf returns p as a provider the body can be passed to unchanged, if it speaks dialect.
+func nativeOf(p provider.Provider, dialect string) (provider.Native, bool) {
+	if p.Dialect() != dialect {
 		return nil, false
 	}
-	n, ok := c.resolved.Provider.(provider.Native)
+	n, ok := p.(provider.Native)
 	return n, ok
 }
 
@@ -33,6 +39,9 @@ type attemptError struct {
 	same bool
 	// input means the target cannot take this request; nothing was sent to it.
 	input bool
+	// server means the input refusal came from the server, not the adapter, so another server
+	// of the same type may still take the request.
+	server bool
 }
 
 func (e *attemptError) Error() string { return e.err.Error() }
@@ -122,79 +131,235 @@ func timeLeft(now, deadline time.Time) time.Duration {
 // caller who has left, or a request past its deadline.
 func (g *gateway) run(c *call, attempt func() error) {
 	ctx := c.r.Context()
-	var upstream, input *attemptError
-	var failedTarget router.Resolved
-	failedAt := 0
-	// rateLimited says every attempt so far was answered with 429 or 529, and retryBy is the
-	// earliest deadline any of them gave. The time spent on the other attempts comes off the
-	// wait the caller is told about, since a Retry-After is a deadline, not a delay to restart.
-	rateLimited := true
-	var retryBy time.Time
+	s := runState{rateLimited: true}
+	// full holds the targets that were at their concurrency cap, in plan order, and fullAt
+	// their places in the plan.
+	var full []router.Resolved
+	var fullAt []int
 	for i, t := range c.plan.Targets {
-		g.use(c, t, i)
-		try := g.try(c, i)
-		err := g.attemptOn(c, i, t, attempt)
-		if err == nil {
-			try.answered()
-			// A stream that broke after its first byte cannot fall back, but it still counts
-			// against the target, unless it broke because the caller left. One that stalled
-			// until the request timeout counts.
-			switch {
-			case !c.cut:
-				c.router.Report(t, true)
-			case !callerGone(c):
-				c.router.Report(t, false)
+		if c.refuses != nil {
+			// Known before a slot is taken, so a full target that could never take the
+			// request is not waited for.
+			if err := c.refuses(t); err != nil {
+				// No attempt runs, so the call lands nowhere and gives back any claim here.
+				if i == 0 {
+					c.unclaim()
+				}
+				g.use(c, t, i)
+				g.skip(&s, i, t, g.try(c, i), &attemptError{err: err, input: true})
+				continue
 			}
-			return
 		}
-		var ae *attemptError
-		if !errors.As(err, &ae) {
-			ae = &attemptError{err: err}
-		}
-		if ae.input {
-			input = ae
-			// A target that could not take the request never answered, so the caller is not
-			// told that every provider is rate limiting when one of them was skipped.
-			rateLimited = false
-			try.skipped()
-			g.fellBack(c, i, "unsupported")
+		release, ok, _ := c.router.Take(ctx, t)
+		if !ok {
+			if i == 0 {
+				// The call was counted on its first target when it was planned; it is not
+				// running there.
+				c.unclaim()
+			}
+			full, fullAt = append(full, t), append(fullAt, i)
+			s.left = append(s.left, leave{i, "busy"})
 			continue
 		}
-		try.failed(ae.err)
-		upstream, failedTarget, failedAt = ae, t, i
-		if at, ok := rateLimitWait(ae.err); ok {
-			retryBy = earliestRetry(retryBy, at)
-		} else {
-			rateLimited = false
-		}
-		if ctx.Err() != nil || !retryable(ae.err) {
-			break
-		}
-		c.router.Report(t, false)
-		if i < len(c.plan.Targets)-1 {
-			g.d.Logger.WarnContext(ctx, "falling back", "route", c.plan.Route, "provider", c.rec.Provider, "model", t.Model, "err", ae.err)
-		}
-		g.fellBack(c, i, fallbackReason(ae.err))
-	}
-	switch {
-	case upstream != nil:
-		// An outage outranks a target that could not take the request, and the answer names
-		// the target that had it, not one that was skipped after it.
-		g.use(c, failedTarget, failedAt)
-		if rateLimited {
-			g.rateLimited(c, timeLeft(g.d.Now(), retryBy))
+		answered, stop := g.tryOn(c, &s, i, t, attempt, release)
+		if answered {
 			return
 		}
-		g.upstreamFailed(c, upstream.err, upstream.same)
-	case input != nil:
-		g.rejected(c, input.err)
+		if stop {
+			full = nil
+			break
+		}
+	}
+	if len(full) > 0 {
+		answered, busy := g.queue(c, &s, full, fullAt, attempt)
+		if answered {
+			return
+		}
+		s.busy = busy
+	}
+	switch {
+	case s.upstream != nil:
+		// An outage outranks a target that could not take the request or was full, and the
+		// answer names the target that had it, not one that was skipped after it.
+		g.use(c, s.failedTarget, s.failedAt)
+		if s.rateLimited {
+			g.rateLimited(c, timeLeft(g.d.Now(), s.retryBy))
+			return
+		}
+		g.upstreamFailed(c, s.upstream.err, s.upstream.same)
+	case s.busy:
+		// Ahead of a target that could not take the request: the full one could, later.
+		g.busy(c)
+	case s.input != nil:
+		g.rejected(c, s.input.err)
 	}
 }
 
+// runState is what the attempts of one call have found so far.
+type runState struct {
+	upstream, input *attemptError
+	failedTarget    router.Resolved
+	failedAt        int
+	// rateLimited says every attempt so far was answered with 429 or 529, and retryBy is the
+	// earliest deadline any of them gave. The time spent on the other attempts comes off the
+	// wait the caller is told about, since a Retry-After is a deadline, not a delay to restart.
+	rateLimited bool
+	retryBy     time.Time
+	// busy says the call waited for a slot and none came.
+	busy bool
+	// last says the attempt running is the call's last, so a failure moves on to nothing.
+	last bool
+	// left holds the targets the call left since its last attempt, counted as fallbacks only
+	// once it lands on another.
+	left []leave
+	// refused holds the provider types that could not take the request, so the call does not
+	// wait for a full target of one of them. Only the adapter's refusals count, found before
+	// anything is sent, since another target of the type would refuse too; a server's own,
+	// such as a 404 from /responses, belongs to that server.
+	refused []string
+}
+
+// leave is target at of the plan, left for reason.
+type leave struct {
+	at     int
+	reason string
+}
+
+// tryOn runs one attempt on t, target i of the plan, holding a slot on it that release
+// gives back. answered says the caller has its answer; stop says no other target should be
+// tried.
+func (g *gateway) tryOn(c *call, s *runState, i int, t router.Resolved, attempt func() error, release func()) (answered, stop bool) {
+	ctx := c.r.Context()
+	g.use(c, t, i)
+	try := g.try(c, i)
+	err := g.attemptOn(c, i, t, attempt, release)
+	if err == nil {
+		g.landed(c, s, i)
+		try.answered()
+		// A stream that broke after its first byte cannot fall back, but it still counts
+		// against the target, unless it broke because the caller left. One that stalled
+		// until the request timeout counts.
+		switch {
+		case !c.cut:
+			c.router.Report(t, true)
+		case !callerGone(c):
+			c.router.Report(t, false)
+		}
+		return true, false
+	}
+	var ae *attemptError
+	if !errors.As(err, &ae) {
+		ae = &attemptError{err: err}
+	}
+	// A refused target never took the call, so the moves wait for the target that does.
+	if ae.input {
+		g.skip(s, i, t, try, ae)
+		return false, false
+	}
+	g.landed(c, s, i)
+	try.failed(ae.err)
+	s.upstream, s.failedTarget, s.failedAt = ae, t, i
+	if at, ok := rateLimitWait(ae.err); ok {
+		s.retryBy = earliestRetry(s.retryBy, at)
+	} else {
+		s.rateLimited = false
+	}
+	if ctx.Err() != nil || !retryable(ae.err) {
+		return false, true
+	}
+	c.router.Report(t, false)
+	if s.last {
+		return false, true
+	}
+	if i < len(c.plan.Targets)-1 {
+		g.d.Logger.WarnContext(ctx, "falling back", "route", c.plan.Route, "provider", c.rec.Provider, "model", t.Model, "err", ae.err)
+	}
+	s.left = append(s.left, leave{i, fallbackReason(ae.err)})
+	return false, false
+}
+
+// skip records that t, target i of the plan, could not take the request.
+func (g *gateway) skip(s *runState, i int, t router.Resolved, tr try, ae *attemptError) {
+	s.input = ae
+	// A target that could not take the request never answered, so the caller is not told
+	// that every provider is rate limiting when one of them was skipped.
+	s.rateLimited = false
+	tr.skipped()
+	s.left = append(s.left, leave{i, "unsupported"})
+	if !ae.server {
+		s.refused = append(s.refused, t.Type)
+	}
+}
+
+// queue waits up to the route's queue_timeout for a slot on any of the full targets and runs
+// the attempt on the first to free one. An attempt that fails sends the call back to wait for
+// the targets it has not tried, in the time left. busy says no slot came in time.
+func (g *gateway) queue(c *call, s *runState, full []router.Resolved, fullAt []int, attempt func() error) (answered, busy bool) {
+	m, route := g.d.Metrics, c.plan.Route
+	until := g.d.Now().Add(c.plan.QueueTimeout)
+	for {
+		full, fullAt = canTake(s, full, fullAt)
+		if len(full) == 0 {
+			return false, false
+		}
+		began := g.d.Now()
+		m.Queued(route, 1)
+		t, release, err := c.router.Wait(c.r.Context(), healthyFirst(full), until.Sub(began))
+		m.Queued(route, -1)
+		if err != nil {
+			return false, true
+		}
+		m.QueueWait(route, g.d.Now().Sub(began))
+		k := slices.IndexFunc(full, func(f router.Resolved) bool { return f.Provider == t.Provider && f.Model == t.Model })
+		i := fullAt[k]
+		full, fullAt = slices.Delete(full, k, k+1), slices.Delete(fullAt, k, k+1)
+		s.last = len(full) == 0
+		answered, stop := g.tryOn(c, s, i, t, attempt, release)
+		if answered || stop {
+			return answered, false
+		}
+	}
+}
+
+// canTake leaves out the full targets of a provider type that has refused the request: the
+// same adapter would refuse it again, so waiting for one would end in a 429 for a request
+// no retry can serve.
+func canTake(s *runState, full []router.Resolved, fullAt []int) ([]router.Resolved, []int) {
+	if len(s.refused) == 0 {
+		return full, fullAt
+	}
+	var keep []router.Resolved
+	var keepAt []int
+	for k, t := range full {
+		if !slices.Contains(s.refused, t.Type) {
+			keep, keepAt = append(keep, t), append(keepAt, fullAt[k])
+		}
+	}
+	return keep, keepAt
+}
+
+// healthyFirst leaves out the full targets in cooldown or found down while any other is full:
+// their attempts fail fast, so they free slots first, and a queued call would be fed to them.
+// Once the healthy ones are used up they are waited for, as a plan tries them last.
+func healthyFirst(full []router.Resolved) []router.Resolved {
+	var keep []router.Resolved
+	for _, t := range full {
+		if !t.Failing {
+			keep = append(keep, t)
+		}
+	}
+	if len(keep) == 0 {
+		return full
+	}
+	return keep
+}
+
 // attemptOn runs attempt on t, target i of the plan, counted as running for the least-busy
-// order and the in-flight gauge until it returns or panics; net/http recovers a panic such as
-// http.ErrAbortHandler, and a count left behind would make the target look busy for good.
-func (g *gateway) attemptOn(c *call, i int, t router.Resolved, attempt func() error) error {
+// order and the in-flight gauge, and holding the slot release gives back, until it returns
+// or panics; net/http recovers a panic such as http.ErrAbortHandler, and a count or slot left
+// behind would make the target look busy for good.
+func (g *gateway) attemptOn(c *call, i int, t router.Resolved, attempt func() error, release func()) error {
+	defer release()
 	end := g.running(c, i, t)
 	defer end()
 	return attempt()
@@ -239,11 +404,7 @@ func (g *gateway) rejected(c *call, err error) {
 // the caller's dialect is passed on as is, since it would fail the same way anywhere.
 func (g *gateway) upstreamFailed(c *call, err error, sameDialect bool) {
 	ctx := c.r.Context()
-	if callerGone(c) {
-		g.d.Logger.InfoContext(ctx, "caller left before the answer", "provider", c.rec.Provider)
-		c.w.WriteHeader(statusCallerGone)
-		c.rec.Status = statusCallerGone
-		g.recordCall(ctx, c)
+	if g.callerLeft(c) {
 		return
 	}
 	g.d.Logger.WarnContext(ctx, "provider call failed", "provider", c.rec.Provider, "err", err)
@@ -279,15 +440,42 @@ func (g *gateway) upstreamFailed(c *call, err error, sameDialect bool) {
 	g.recordCall(ctx, c)
 }
 
+// busy answers a call that found every target it had left at its concurrency cap and waited
+// for a slot in vain. It is a 429 so an SDK retries after a moment, as it would for a
+// provider's own rate limit.
+func (g *gateway) busy(c *call) {
+	ctx := c.r.Context()
+	if g.callerLeft(c) {
+		return
+	}
+	g.d.Metrics.Limited("upstream_busy")
+	g.d.Logger.WarnContext(ctx, "every provider is at its concurrency limit", "route", c.plan.Route)
+	c.w.Header().Set("Retry-After", "1")
+	c.fail(c.w, http.StatusTooManyRequests, "rate_limit_error", "upstream_busy", "",
+		"every provider for this model is at its concurrency limit; retry after 1 second")
+	c.rec.Status = http.StatusTooManyRequests
+	g.recordCall(ctx, c)
+}
+
+// callerLeft answers and records a call whose caller hung up before its answer, and reports
+// whether it did.
+func (g *gateway) callerLeft(c *call) bool {
+	if !callerGone(c) {
+		return false
+	}
+	ctx := c.r.Context()
+	g.d.Logger.InfoContext(ctx, "caller left before the answer", "provider", c.rec.Provider)
+	c.w.WriteHeader(statusCallerGone)
+	c.rec.Status = statusCallerGone
+	g.recordCall(ctx, c)
+	return true
+}
+
 // rateLimited answers a call whose every attempt was rate limiting, with the shortest wait
 // a provider asked for, so an SDK backs off instead of treating the gateway as broken.
 func (g *gateway) rateLimited(c *call, wait time.Duration) {
 	ctx := c.r.Context()
-	if callerGone(c) {
-		g.d.Logger.InfoContext(ctx, "caller left before the answer", "provider", c.rec.Provider)
-		c.w.WriteHeader(statusCallerGone)
-		c.rec.Status = statusCallerGone
-		g.recordCall(ctx, c)
+	if g.callerLeft(c) {
 		return
 	}
 	if wait <= 0 {
