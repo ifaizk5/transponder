@@ -25,17 +25,9 @@
 </p>
 
 > [!TIP]
-> **New in v0.3.0:** sign-in with OIDC and roles, access per route, a JSON admin API with an audit log, Postgres with several replicas sharing budgets, Prometheus metrics, OTLP tracing, images in chat, the OpenAI Responses API, and a five-minute demo. It is also faster than v0.2.4 on the same machine:
+> **New in v0.4.0:** pools of self-hosted GPU servers. Spread one model across several vLLM, Ollama or llama.cpp servers with tiers and weights, skip a server its health check finds down, cap the calls each server runs at once with a short wait queue shared by every replica, and set defaults and bounds for `max_tokens`, `temperature` and friends per route. Also new: headers and an attempt timeout per provider, `transponder keys create`, and free calls that pass a USD budget. [The self-hosting guide](docs/self-hosting.md) walks through a whole setup, and the demo runs a pool.
 >
-> | Measured with `bench/` | v0.2.4 | v0.3.0 |
-> |---|---:|---:|
-> | Chat calls a second at full load | 5,836 | **12,235** (2.1 times) |
-> | p99 latency added at full load | 47.0 ms | **11.6 ms** (75% lower) |
-> | Streamed calls that failed at full load | 56% | **0** |
-> | CPU time of one streamed call | 199 µs | **141 µs** (29% lower) |
-> | Allocations of one streamed call | 1,281 | **770** (40% fewer) |
->
-> Method, machine and every number: [docs/benchmarks.md](docs/benchmarks.md). Upgrading from v0.2.4? One change can break a config: `${VAR}` [no longer adds YAML structure](docs/configuration.md#where-settings-come-from).
+> The new features are opt-in: a config without the new keys keeps its routes, limits and keys. Some behavior changes without a key, such as redirects to another host no longer followed, a 503 `store_unavailable` while keys cannot be read, and fewer moves counted in `transponder_fallbacks_total`; [the changelog](CHANGELOG.md) lists them. Upgrading from v0.3.4? A config file now fails to load if a route names a model that an earlier pattern already matches, or if it sets `auth.oidc` claims or `clock_skew` without an issuer; the error says which route or key to fix. Speed numbers are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Contents
 
@@ -187,7 +179,7 @@ flowchart TB
 - Defaults and bounds per route for `max_tokens`, `temperature`, `top_p`, `top_k` and `reasoning_effort`, so callers get sensible settings without asking. [Route params](docs/configuration.md#route-params)
 
 **Providers and APIs**
-- 18 provider types, plus any OpenAI-compatible server. [Providers](#providers)
+- 21 provider types, plus any OpenAI-compatible server. [Providers](#providers)
 - `/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/models` and `/v1/messages`, plain and streamed, with tools and images translated between dialects. [Use it with your tools](#use-it-with-your-tools)
 - Claude Code through `/v1/messages`, unchanged for Anthropic and translated for other targets. [Claude Code](#use-it-with-your-tools)
 
@@ -900,9 +892,10 @@ Released:
 - **v0.2.2** the Anthropic API in and out, Gemini, translation between dialects, Claude Code
 - **v0.2.3** budgets, token limits and request limits
 - **v0.2.4** fallback with a cooldown, `GET /v1/usage`
-- **v0.3.0** OIDC and roles, access per route, the admin API with an audit log, Postgres and several replicas, metrics, tracing, the demo, images, the Responses API, and the speed work above
+- **v0.3.0** OIDC and roles, access per route, the admin API with an audit log, Postgres and several replicas, metrics, tracing, the demo, images, the Responses API, and the speed work in [docs/benchmarks.md](docs/benchmarks.md)
+- **v0.4.0** pools of self-hosted GPU servers: tiers and weights, health checks, a concurrency cap with a wait queue shared across replicas, and defaults and bounds per route ([guide](docs/self-hosting.md))
 
-Next: **v0.4.0**, pools of self-hosted GPU servers ([guide](docs/self-hosting.md)); then translating the Responses API for Anthropic and Gemini targets, stored responses tied to their caller, organisations, Bedrock and Vertex, caching, and the mothership web console. The release plan is in [design section 15](docs/design.md#15-release-plan), and the work is tracked in [issues](https://github.com/raven-clown/transponder/issues).
+Next: translating the Responses API for Anthropic and Gemini targets, stored responses tied to their caller, organisations, Bedrock and Vertex, caching, and the mothership web console. The release plan is in [design section 15](docs/design.md#15-release-plan), and the work is tracked in [issues](https://github.com/raven-clown/transponder/issues).
 
 ## How to help
 
